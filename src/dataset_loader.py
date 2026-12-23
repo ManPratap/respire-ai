@@ -1,60 +1,52 @@
 import os
-import pandas as pd
+
+import torch
 from PIL import Image
 from torch.utils.data import Dataset
 
+LABELS = [
+    'Atelectasis', 'Cardiomegaly', 'Effusion', 'Infiltration',
+    'Mass', 'Nodule', 'Pneumonia', 'Pneumothorax',
+    'Consolidation', 'Edema', 'Emphysema', 'Fibrosis',
+    'Pleural_Thickening', 'Hernia'
+]
+
+
+def find_images(image_root):
+    """Map every PNG file name under image_root to its full path."""
+    paths = {}
+    for root, _, files in os.walk(image_root):
+        for name in files:
+            if name.endswith(".png"):
+                paths[name] = os.path.join(root, name)
+    return paths
+
+
+def label_vector(finding_labels):
+    """'Mass|Nodule' -> 14 zeros and ones. 'No Finding' -> all zeros."""
+    present = set(finding_labels.split("|"))
+    return torch.tensor([float(name in present) for name in LABELS])
+
 
 class ChestXrayDataset(Dataset):
+    """One row of the NIH CSV per item: (image, 14 labels)."""
 
-    def __init__(self, csv_file, image_root, transform=None):
-
-        self.data = pd.read_csv(csv_file)
-        self.image_root = image_root
+    def __init__(self, rows, image_paths, transform):
+        missing = [n for n in rows["Image Index"] if n not in image_paths]
+        if missing:
+            # Swapping in another image would silently change the split, so stop.
+            raise FileNotFoundError(
+                f"{len(missing)} images are listed but not on disk, e.g. {missing[0]}"
+            )
+        self.names = rows["Image Index"].tolist()
+        self.findings = rows["Finding Labels"].tolist()
+        self.image_paths = image_paths
         self.transform = transform
 
-        self.labels = [
-            'Atelectasis','Cardiomegaly','Effusion','Infiltration',
-            'Mass','Nodule','Pneumonia','Pneumothorax',
-            'Consolidation','Edema','Emphysema','Fibrosis',
-            'Pleural_Thickening','Hernia'
-        ]
-        self.image_paths = {}
-
-        for root, dirs, files in os.walk(image_root):
-            for file in files:
-                if file.endswith(".png"):
-                    self.image_paths[file] = os.path.join(root, file)
-
-        print("Total images found:", len(self.image_paths))
-
-
     def __len__(self):
-        return len(self.data)
-
+        return len(self.names)
 
     def __getitem__(self, idx):
-
-        row = self.data.iloc[idx]
-
-        img_name = row["Image Index"]
-        label_string = row["Finding Labels"]
-
-        img_path = self.image_paths[img_name]
-
-        image = Image.open(img_path).convert("RGB")
-
-        label_vector = [0]*14
-
-        if label_string != "No Finding":
-
-            diseases = label_string.split("|")
-
-            for disease in diseases:
-                if disease in self.labels:
-                    label_vector[self.labels.index(disease)] = 1
-
-        if self.transform:
-            image = self.transform(image)
-
-        import torch
-        return image, torch.tensor(label_vector)
+        with Image.open(self.image_paths[self.names[idx]]) as f:
+            image = f.convert("RGB")
+        return self.transform(image), label_vector(self.findings[idx])

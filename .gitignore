@@ -13,3 +13,7 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# Smaller image copies and test cache
+/archive_224
+.pytest_cache/

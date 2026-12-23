@@ -1,14 +1,16 @@
 import streamlit as st
 import torch
-import torch.nn as nn
-import torchvision.models as models
-from torchvision import transforms
 from PIL import Image
 import numpy as np
-import cv2
 import json
 import os
+import threading
 from datetime import datetime
+
+from dataset_loader import LABELS
+from gradcam import GradCAM, overlay_heatmap
+from model import get_model
+from transforms import val_transform
 
 st.set_page_config(
     page_title="RespireAI Chest X-Ray Analysis",
@@ -146,12 +148,6 @@ section[data-testid="stFileUploadDropzone"] {
 </style>
 """, unsafe_allow_html=True)
 
-LABELS = [
-    'Atelectasis','Cardiomegaly','Effusion','Infiltration',
-    'Mass','Nodule','Pneumonia','Pneumothorax',
-    'Consolidation','Edema','Emphysema','Fibrosis',
-    'Pleural_Thickening','Hernia'
-]
 DISEASE_INFO = {
     'Atelectasis':        'Partial or complete lung collapse',
     'Cardiomegaly':       'Enlargement of the heart',
@@ -178,40 +174,21 @@ def load_thresholds():
     return {l: 0.5 for l in LABELS}
 
 @st.cache_resource
+def model_lock():
+    # All visitors share one model. Two Grad-CAMs on it at once crash Python,
+    # so analyses take turns.
+    return threading.Lock()
+
+@st.cache_resource
 def load_model():
-    m = models.densenet121(weights=None)
-    m.classifier = nn.Linear(m.classifier.in_features, 14)
+    m = get_model(pretrained=False)
     if os.path.exists(MODEL_PATH):
-        m.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
+        m.load_state_dict(torch.load(MODEL_PATH, map_location="cpu", weights_only=True))
         m.eval(); return m
     return None
 
-class GradCAM:
-    def __init__(self, model, layer):
-        self.model = model; self.grads = self.acts = None
-        layer.register_forward_hook(lambda m,i,o: setattr(self,'acts',o))
-        layer.register_backward_hook(lambda m,gi,go: setattr(self,'grads',go[0]))
-    def generate(self, t, idx):
-        out = self.model(t); self.model.zero_grad(); out[0,idx].backward()
-        g = self.grads[0].cpu().data.numpy(); a = self.acts[0].cpu().data.numpy()
-        w = np.mean(g, axis=(1,2))
-        cam = sum(w[i]*a[i] for i in range(len(w)))
-        cam = np.maximum(cam,0); cam = cv2.resize(cam,(224,224))
-        cam -= cam.min()
-        if cam.max()>0: cam /= cam.max()
-        return cam
-
-def make_overlay(img, cam):
-    h = cv2.applyColorMap(np.uint8(255*cam), cv2.COLORMAP_INFERNO)
-    o = 0.55*np.float32(h)/255 + 0.45*np.float32(img)/255
-    return (o/o.max()*255).astype(np.uint8)
-
-tfm = transforms.Compose([
-    transforms.Resize((224,224)), transforms.ToTensor(),
-    transforms.Normalize([0.485,0.456,0.406],[0.229,0.224,0.225])
-])
-
 def sev(pct):
+    if pct==0:  return "None",     "#22c55e"
     if pct<10:  return "Mild",     "#22c55e"
     if pct<30:  return "Moderate", "#eab308"
     if pct<60:  return "Severe",   "#f97316"
@@ -241,7 +218,7 @@ def build_report_html(detected, dmg, sv, sv_col, now):
         {findings}
         <div class="rp-div"></div>
         <div class="rp-sec">Quantitative Analysis</div>
-        <div class="rp-row"><span class="rp-k">Affected area</span><span class="rp-v">{dmg:.1f}%</span></div>
+        <div class="rp-row"><span class="rp-k">Highlighted area</span><span class="rp-v">{dmg:.1f}%</span></div>
         <div class="rp-row"><span class="rp-k">Severity</span><span class="rp-v" style="color:{sv_col}">{sv}</span></div>
         <div class="rp-row"><span class="rp-k">Findings</span><span class="rp-v">{len(detected)} of 14 classes</span></div>
         <div class="rp-div"></div>
@@ -260,7 +237,7 @@ def plain_report(detected, dmg, sv):
         for d,p in detected:
             lines += [f"[+] {d:<22} {p*100:5.1f}%",f"    {DISEASE_INFO.get(d,'')}"]
     lines += ["","QUANTITATIVE ANALYSIS","-"*42,
-              f"Affected area  : {dmg:.1f}%",f"Severity       : {sv}",
+              f"Highlighted    : {dmg:.1f}%",f"Severity       : {sv}",
               f"Findings       : {len(detected)} / 14",
               "","DISCLAIMER","-"*42,
               "AI-generated. Not for clinical use.",
@@ -274,7 +251,7 @@ st.markdown("""
 </div>
 <div class="stat-strip">
     <div class="stat-item"><div class="stat-num">14</div><div class="stat-label">Diseases</div></div>
-    <div class="stat-item"><div class="stat-num">112K</div><div class="stat-label">Images</div></div>
+    <div class="stat-item"><div class="stat-num">112K</div><div class="stat-label">Images in dataset</div></div>
     <div class="stat-item"><div class="stat-num">NIH</div><div class="stat-label">Dataset</div></div>
     <div class="stat-item"><div class="stat-num">DenseNet</div><div class="stat-label">Architecture</div></div>
 </div>
@@ -293,7 +270,7 @@ with left:
     uploaded = st.file_uploader("xray", type=["png","jpg","jpeg"], label_visibility="collapsed")
     if uploaded:
         image = Image.open(uploaded).convert("RGB")
-        st.image(image, use_container_width=True)
+        st.image(image, width="stretch")
         st.markdown("<br>", unsafe_allow_html=True)
         run = st.button("⚡  RUN ANALYSIS")
     else:
@@ -313,23 +290,25 @@ with right:
             <div class="empty-text">UPLOAD AN X-RAY AND<br>CLICK RUN ANALYSIS</div>
         </div>""", unsafe_allow_html=True)
     else:
-        with st.spinner("Analyzing..."):
+        with st.spinner("Analyzing..."), model_lock():
             img_arr = np.array(image.resize((224,224)))
-            tensor  = tfm(image).unsqueeze(0)
+            tensor  = val_transform(image).unsqueeze(0)
             with torch.no_grad():
                 probs = torch.sigmoid(model(tensor)).cpu().numpy()[0]
             detected = sorted(
                 [(LABELS[i], float(probs[i])) for i in range(14)
-                 if probs[i] > thresholds.get(LABELS[i], 0.5)], 
+                 if probs[i] >= thresholds.get(LABELS[i], 0.5)],
                 key=lambda x: x[1], reverse=True
             )
-            gc   = GradCAM(model, model.features[-1])
             top3 = np.argsort(probs)[::-1][:3]
-            cams = [(LABELS[i], float(probs[i]),
-                     gc.generate(tfm(image).unsqueeze(0).requires_grad_(True), i))
-                    for i in top3]
-            combined = np.max([c for _,_,c in cams], axis=0)
-            dmg_pct  = (combined > 0.5).sum() / combined.size * 100
+            with GradCAM(model, model.features[-1]) as gc:
+                cams = [(LABELS[i], float(probs[i]), gc.generate(tensor.clone(), i))
+                        for i in top3]
+            # Only diseases above their threshold count towards the highlighted area,
+            # so an X-ray with no findings is never given a severity.
+            found = {d for d, _ in detected}
+            maps  = [c for lbl, _, c in cams if lbl in found]
+            dmg_pct = (np.max(maps, axis=0) > 0.5).mean() * 100 if maps else 0.0
             sv, sv_col = sev(dmg_pct)
 
         st.markdown(f"""
@@ -340,7 +319,7 @@ with right:
             </div>
             <div class="metric-card" style="border-top-color:#f472b6">
                 <div class="metric-val" style="color:#f472b6">{dmg_pct:.0f}%</div>
-                <div class="metric-lbl">Affected Area</div>
+                <div class="metric-lbl">Highlighted Area</div>
             </div>
             <div class="metric-card" style="border-top-color:{sv_col}">
                 <div class="metric-val" style="color:{sv_col};font-size:1.9rem">{sv}</div>
@@ -353,7 +332,7 @@ with right:
         st.markdown('<span class="sec-title">All 14 Pathologies</span>', unsafe_allow_html=True)
         for i, label in enumerate(LABELS):
             p   = float(probs[i])
-            hit = p > thresholds.get(label, 0.5)
+            hit = p >= thresholds.get(label, 0.5)
             col = "#ef4444" if hit else "#22c55e"
             st.markdown(f"""
             <div class="disease-item">
@@ -369,7 +348,7 @@ with right:
         g1,g2,g3 = st.columns(3)
         for gcol,(lbl,prob,cam) in zip([g1,g2,g3], cams):
             with gcol:
-                st.image(make_overlay(img_arr,cam), use_container_width=True)
+                st.image(overlay_heatmap(img_arr, cam), width="stretch")
                 st.markdown(f'<div class="gcam-lbl">{lbl}<br>{prob*100:.1f}%</div>', unsafe_allow_html=True)
 
 if uploaded and run and 'detected' in dir():
