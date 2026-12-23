@@ -1,157 +1,167 @@
-import torch
-import numpy as np
-from torch.utils.data import DataLoader, Subset, Dataset
-from torchvision import transforms
-from sklearn.metrics import (
-    precision_score, recall_score, f1_score,
-    roc_auc_score, precision_recall_curve
-)
-import torchvision.models as models
-import torch.nn as nn
-import pandas as pd
+"""Score the model on patients it has never seen.
+
+1. Choose one threshold per disease on the VALIDATION patients.
+2. Apply those fixed thresholds to the TEST patients and report the scores.
+"""
+import argparse
+import json
 import os
-from PIL import Image
 
-# -------------------------
-# Paths
-# -------------------------
-DATA_CSV  = "../archive/Data_Entry_2017.csv"
-DATA_ROOT = "../archive"
-MODEL_PATH = "../best_model.pth"
+import numpy as np
+import torch
+from sklearn.metrics import (
+    f1_score, precision_recall_curve, precision_score, recall_score, roc_auc_score
+)
+from torch.utils.data import DataLoader
 
-LABELS = [
-    'Atelectasis','Cardiomegaly','Effusion','Infiltration',
-    'Mass','Nodule','Pneumonia','Pneumothorax',
-    'Consolidation','Edema','Emphysema','Fibrosis',
-    'Pleural_Thickening','Hernia'
-]
+from dataset_loader import LABELS, ChestXrayDataset, find_images
+from model import get_model
+from splits import SEED, splits_from_data_dir
+from transforms import val_transform
 
-val_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225])
-])
 
-class ChestXrayDataset(Dataset):
-    def __init__(self, csv_file, image_root, transform=None):
-        self.data = pd.read_csv(csv_file)
-        self.transform = transform
-        self.image_paths = {}
-        for root, dirs, files in os.walk(image_root):
-            for f in files:
-                if f.endswith(".png"):
-                    self.image_paths[f] = os.path.join(root, f)
-        print(f"Total images found: {len(self.image_paths)}")
+def predict(model, dataset, device, batch_size, workers):
+    loader = DataLoader(dataset, batch_size=batch_size, num_workers=workers)
+    probs, labels = [], []
+    model.eval()
+    with torch.no_grad():
+        for images, y in loader:
+            probs.append(torch.sigmoid(model(images.to(device))).cpu().numpy())
+            labels.append(y.numpy())
+    return np.vstack(probs), np.vstack(labels).astype(int)
 
-    def __len__(self):
-        return len(self.data)
 
-    def __getitem__(self, idx):
-        row = self.data.iloc[idx]
-        img_name = row["Image Index"]
-        label_vector = [0] * 14
-        if row["Finding Labels"] != "No Finding":
-            for d in row["Finding Labels"].split("|"):
-                if d in LABELS:
-                    label_vector[LABELS.index(d)] = 1
-        if img_name not in self.image_paths:
-            return self.__getitem__((idx + 1) % len(self.data))
-        try:
-            image = Image.open(self.image_paths[img_name]).convert("RGB")
-        except Exception:
-            return self.__getitem__((idx + 1) % len(self.data))
-        if self.transform:
-            image = self.transform(image)
-        return image, torch.tensor(label_vector)
+def tune_thresholds(labels, probs):
+    """The threshold with the best F1 for each disease."""
+    thresholds = []
+    for i, name in enumerate(LABELS):
+        if labels[:, i].sum() == 0:
+            print(f"No validation cases of {name}; using 0.5")
+            thresholds.append(0.5)
+            continue
+        precision, recall, cuts = precision_recall_curve(labels[:, i], probs[:, i])
+        # The last precision/recall point has no threshold attached to it.
+        f1 = 2 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + 1e-8)
+        thresholds.append(float(cuts[np.argmax(f1)]))
+    return np.array(thresholds)
 
-def get_model():
-    model = models.densenet121(weights=models.DenseNet121_Weights.IMAGENET1K_V1)
-    model.classifier = nn.Linear(model.classifier.in_features, 14)
-    return model
+
+def macro_auc(labels, probs):
+    """Mean AUC over the diseases that have both positive and negative cases."""
+    aucs = [roc_auc_score(labels[:, i], probs[:, i])
+            for i in range(labels.shape[1]) if 0 < labels[:, i].sum() < len(labels)]
+    return float(np.mean(aucs)) if aucs else None
+
+
+def auc_interval(labels, probs, patients, repeats=200):
+    """95% interval for macro AUC. Resamples patients, not images, because
+    images of one patient are not independent."""
+    rng = np.random.default_rng(SEED)
+    groups = [np.flatnonzero(patients == p) for p in np.unique(patients)]
+    scores = []
+    for _ in range(repeats):
+        chosen = rng.integers(len(groups), size=len(groups))
+        idx = np.concatenate([groups[g] for g in chosen])
+        score = macro_auc(labels[idx], probs[idx])
+        if score is not None:
+            scores.append(score)
+    return [float(x) for x in np.percentile(scores, [2.5, 97.5])] if scores else None
+
+
+def score(labels, probs, thresholds, patients):
+    predicted = (probs >= thresholds).astype(int)
+    per_disease = {}
+    for i, name in enumerate(LABELS):
+        y, p = labels[:, i], predicted[:, i]
+        has_both = 0 < y.sum() < len(y)
+        per_disease[name] = {
+            "auc": float(roc_auc_score(y, probs[:, i])) if has_both else None,
+            "f1": float(f1_score(y, p, zero_division=0)),
+            "precision": float(precision_score(y, p, zero_division=0)),
+            "recall": float(recall_score(y, p, zero_division=0)),
+            "positives": int(y.sum()),
+            "threshold": float(thresholds[i]),
+        }
+    healthy = labels.sum(axis=1) == 0
+    return {
+        "test_images": len(labels),
+        "test_patients": len(np.unique(patients)),
+        "macro_auc": macro_auc(labels, probs),
+        "macro_auc_95_interval": auc_interval(labels, probs, patients),
+        "macro_f1": float(np.mean([d["f1"] for d in per_disease.values()])),
+        "macro_precision": float(np.mean([d["precision"] for d in per_disease.values()])),
+        "macro_recall": float(np.mean([d["recall"] for d in per_disease.values()])),
+        # Of X-rays labelled "No Finding", how many get at least one alarm?
+        "healthy_flagged": float(predicted[healthy].any(axis=1).mean()) if healthy.any() else None,
+        "per_disease": per_disease,
+    }
+
+
+def to_markdown(r):
+    def show(x):
+        return "n/a" if x is None else f"{x:.3f}"
+
+    interval = r["macro_auc_95_interval"]
+    interval = f" (95% interval {interval[0]:.3f} to {interval[1]:.3f})" if interval else ""
+    lines = [
+        f"Test set: {r['test_images']:,} images from {r['test_patients']:,} patients "
+        "not used for training or for choosing thresholds.",
+        "",
+        "| Metric (macro, 14 classes) | Value |",
+        "| --- | --- |",
+        f"| ROC-AUC | {show(r['macro_auc'])}{interval} |",
+        f"| F1 | {show(r['macro_f1'])} |",
+        f"| Precision | {show(r['macro_precision'])} |",
+        f"| Recall | {show(r['macro_recall'])} |",
+        f"| \"No Finding\" X-rays with at least one false alarm | {show(r['healthy_flagged'])} |",
+        "",
+        "| Disease | Test cases | ROC-AUC | F1 | Precision | Recall |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for name, d in r["per_disease"].items():
+        lines.append(f"| {name.replace('_', ' ')} | {d['positives']} | {show(d['auc'])} | "
+                     f"{show(d['f1'])} | {show(d['precision'])} | {show(d['recall'])} |")
+    return "\n".join(lines) + "\n"
+
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="../archive")
+    parser.add_argument("--images", default=None, help="image folder, if not inside --data")
+    parser.add_argument("--weights", default="../best_model.pth")
+    parser.add_argument("--out", default="..", help="where to write thresholds and results")
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
+    splits = splits_from_data_dir(args.data)
+    image_paths = find_images(args.images or args.data)
 
-    dataset = ChestXrayDataset(DATA_CSV, DATA_ROOT, val_transform)
-
-    # Use last 10000 as test set
-    test_indices = list(range(len(dataset) - 10000, len(dataset)))
-    test_dataset = Subset(dataset, test_indices)
-    test_loader  = DataLoader(test_dataset, batch_size=8, shuffle=False, num_workers=0)
-
-    print(f"Test set size: {len(test_dataset)}")
-
-    model = get_model()
-    model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
+    model = get_model(pretrained=False)
+    model.load_state_dict(torch.load(args.weights, map_location=device, weights_only=True))
     model.to(device)
-    model.eval()
 
-    all_preds  = []
-    all_labels = []
+    def run(name):
+        dataset = ChestXrayDataset(splits[name], image_paths, val_transform)
+        print(f"Predicting {name}: {len(dataset)} images", flush=True)
+        return predict(model, dataset, device, args.batch_size, args.workers)
 
-    print("Running inference...")
-    with torch.no_grad():
-        for imgs, lbls in test_loader:
-            imgs = imgs.to(device)
-            probs = torch.sigmoid(model(imgs)).cpu().numpy()
-            all_preds.append(probs)
-            all_labels.append(lbls.numpy())
+    val_probs, val_labels = run("val")
+    thresholds = tune_thresholds(val_labels, val_probs)
+    test_probs, test_labels = run("test")
+    results = score(test_labels, test_probs, thresholds, splits["test"]["Patient ID"].to_numpy())
 
-    all_preds  = np.vstack(all_preds)
-    all_labels = np.vstack(all_labels)
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "best_thresholds.json"), "w") as f:
+        json.dump(dict(zip(LABELS, thresholds.tolist())), f, indent=2)
+    with open(os.path.join(args.out, "results.json"), "w") as f:
+        json.dump(results, f, indent=2)
+    table = to_markdown(results)
+    with open(os.path.join(args.out, "results.md"), "w") as f:
+        f.write(table)
+    print("\n" + table)
 
-    # Find best thresholds
-    best_thresholds = []
-    print("\nPer-disease results:")
-    print(f"{'Disease':<22} {'Threshold':>10} {'AUC':>7} {'TP':>5} {'FP':>5} {'FN':>5}")
-    print("-" * 60)
-
-    for i, disease in enumerate(LABELS):
-        try:
-            auc = roc_auc_score(all_labels[:, i], all_preds[:, i])
-        except Exception:
-            auc = 0.0
-
-        prec, rec, thresholds = precision_recall_curve(all_labels[:, i], all_preds[:, i])
-        f1s = (2 * prec * rec) / (prec + rec + 1e-8)
-        best_idx = np.argmax(f1s)
-        best_t   = float(thresholds[min(best_idx, len(thresholds)-1)])
-        best_thresholds.append(best_t)
-
-        preds_i = (all_preds[:, i] > best_t).astype(int)
-        tp = int(((preds_i == 1) & (all_labels[:, i] == 1)).sum())
-        fp = int(((preds_i == 1) & (all_labels[:, i] == 0)).sum())
-        fn = int(((preds_i == 0) & (all_labels[:, i] == 1)).sum())
-
-        print(f"{disease:<22} {best_t:>10.3f} {auc:>7.3f} {tp:>5} {fp:>5} {fn:>5}")
-
-    # Apply thresholds
-    pred_binary = np.zeros_like(all_preds)
-    for i in range(len(best_thresholds)):
-        pred_binary[:, i] = (all_preds[:, i] > best_thresholds[i]).astype(int)
-
-    precision = precision_score(all_labels, pred_binary, average="macro", zero_division=0)
-    recall    = recall_score(all_labels, pred_binary, average="macro", zero_division=0)
-    f1        = f1_score(all_labels, pred_binary, average="macro", zero_division=0)
-    try:
-        auc = roc_auc_score(all_labels, all_preds, average="macro")
-    except Exception:
-        auc = 0.0
-
-    print("\n========== Overall Results ==========")
-    print(f"Precision (macro) : {precision:.3f}")
-    print(f"Recall    (macro) : {recall:.3f}")
-    print(f"F1        (macro) : {f1:.3f}")
-    print(f"ROC-AUC   (macro) : {auc:.3f}")
-
-    # Save thresholds
-    import json
-    threshold_dict = {LABELS[i]: best_thresholds[i] for i in range(len(LABELS))}
-    with open("../best_thresholds.json", "w") as f:
-        json.dump(threshold_dict, f, indent=2)
-    print("\nThresholds saved to best_thresholds.json")
 
 if __name__ == "__main__":
     main()

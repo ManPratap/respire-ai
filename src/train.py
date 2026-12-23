@@ -1,205 +1,150 @@
+import argparse
+import random
+
 import torch
 import torch.nn as nn
-import torchvision.models as models
-from torch.utils.data import DataLoader, random_split, Subset, WeightedRandomSampler, Dataset
-from torchvision import transforms
+from torch.utils.data import DataLoader
 from tqdm import tqdm
-import pandas as pd
-import random
-import os
-from PIL import Image
 
-DATA_CSV  = "../archive/Data_Entry_2017.csv"
-DATA_ROOT = "../archive"
-MODEL_OUT = "../best_model.pth"
+from dataset_loader import ChestXrayDataset, find_images, label_vector
+from model import get_model
+from splits import SEED, splits_from_data_dir
+from transforms import train_transform, val_transform
 
+PATIENCE = 5
 
-LABELS = [
-    'Atelectasis','Cardiomegaly','Effusion','Infiltration',
-    'Mass','Nodule','Pneumonia','Pneumothorax',
-    'Consolidation','Edema','Emphysema','Fibrosis',
-    'Pleural_Thickening','Hernia'
-]
-
-train_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.RandomHorizontalFlip(),
-    transforms.RandomRotation(10),
-    transforms.ColorJitter(brightness=0.2, contrast=0.2),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225])
-])
-
-val_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                         std=[0.229, 0.224, 0.225])
-])
+# The learning rates below were chosen for batches of 8. Bigger batches take
+# fewer steps, so we scale the rates by batch_size / 8 (linear scaling rule).
+BASE_BATCH = 8
 
 
-class ChestXrayDataset(Dataset):
-    def __init__(self, csv_file, image_root, transform=None):
-        self.data = pd.read_csv(csv_file)
-        self.transform = transform
-        self.image_paths = {}
-        for root, dirs, files in os.walk(image_root):
-            for f in files:
-                if f.endswith(".png"):
-                    self.image_paths[f] = os.path.join(root, f)
-        print(f"Total images found: {len(self.image_paths)}", flush=True)
+def get_pos_weight(rows):
+    """How much more a missed disease costs than a false alarm, per disease.
 
-    def __len__(self):
-        return len(self.data)
-
-    def __getitem__(self, idx):
-        row = self.data.iloc[idx]
-        image = Image.open(self.image_paths[row["Image Index"]]).convert("RGB")
-        label_vector = [0] * 14
-        if row["Finding Labels"] != "No Finding":
-            for d in row["Finding Labels"].split("|"):
-                if d in LABELS:
-                    label_vector[LABELS.index(d)] = 1
-        if self.transform:
-            image = self.transform(image)
-        return image, torch.tensor(label_vector)
+    Uses training rows only. Clamped to 1-10 so Hernia does not dominate.
+    """
+    labels = torch.stack([label_vector(f) for f in rows["Finding Labels"]])
+    positives = labels.sum(dim=0).clamp(min=1)
+    return ((len(labels) - positives) / positives).clamp(1.0, 10.0)
 
 
-def get_model():
-    model = models.densenet121(weights=models.DenseNet121_Weights.IMAGENET1K_V1)
-    model.classifier = nn.Linear(model.classifier.in_features, 14)
-    return model
+def set_phase(model, phase, scale):
+    """Unfreeze more of the network in each phase and return a new optimizer."""
+    if phase == 1:
+        backbone, backbone_lr, head_lr = [], 0.0, 3e-4
+    elif phase == 2:
+        backbone = [p for n, p in model.features.named_parameters()
+                    if "denseblock4" in n or "norm5" in n]
+        backbone_lr, head_lr = 1e-5, 1e-4
+    else:
+        backbone, backbone_lr, head_lr = list(model.features.parameters()), 2e-6, 2e-5
+
+    for p in model.features.parameters():
+        p.requires_grad = False
+    for p in backbone:
+        p.requires_grad = True
+
+    groups = [{"params": model.classifier.parameters(), "lr": head_lr * scale}]
+    if backbone:
+        groups.append({"params": backbone, "lr": backbone_lr * scale})
+    optimizer = torch.optim.Adam(groups, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="min", patience=2, factor=0.5)
+    return optimizer, scheduler
+
+
+def phase_for(epoch):
+    """Epochs 1-4: classifier. 5-9: plus last dense block. 10+: everything."""
+    return 1 if epoch <= 4 else 2 if epoch <= 9 else 3
+
+
+def validation_loss(model, loader, criterion, device):
+    model.eval()
+    total, count = 0.0, 0
+    with torch.no_grad():
+        for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
+            total += criterion(model(images), labels).item() * len(images)
+            count += len(images)
+    return total / count
 
 
 def main():
-    random.seed(42)
-    torch.manual_seed(42)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="../archive",
+                        help="folder with Data_Entry_2017.csv and the two official list files")
+    parser.add_argument("--images", default=None, help="image folder, if not inside --data")
+    parser.add_argument("--out", default="../best_model.pth")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--max-train-images", type=int, default=None)
+    parser.add_argument("--no-pretrained", action="store_true",
+                        help="start from random weights (only useful for a quick check)")
+    args = parser.parse_args()
 
+    random.seed(SEED)
+    torch.manual_seed(SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}", flush=True)
+    use_amp = device.type == "cuda"
+    print("Device:", device, flush=True)
 
-    full_dataset = ChestXrayDataset(DATA_CSV, DATA_ROOT, train_transform)
+    splits = splits_from_data_dir(args.data, args.max_train_images)
+    for name, rows in splits.items():
+        print(f"{name:<6}{len(rows):>7} images {rows['Patient ID'].nunique():>7} patients")
 
-    SUBSET_SIZE = 15000
-    indices = random.sample(range(len(full_dataset)), SUBSET_SIZE)
-    subset  = Subset(full_dataset, indices)
+    image_paths = find_images(args.images or args.data)
+    train_ds = ChestXrayDataset(splits["train"], image_paths, train_transform)
+    val_ds = ChestXrayDataset(splits["val"], image_paths, val_transform)
 
-    TRAIN_SIZE = 12750
-    VAL_SIZE   = 2250
-    train_ds, val_ds = random_split(subset, [TRAIN_SIZE, VAL_SIZE])
+    # Plain shuffling: healthy X-rays are seen as often as they occur, and
+    # pos_weight alone handles rare diseases.
+    loader_args = dict(batch_size=args.batch_size, num_workers=args.workers, pin_memory=use_amp)
+    train_loader = DataLoader(train_ds, shuffle=True, **loader_args)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_args)
 
-    df = pd.read_csv(DATA_CSV).iloc[indices].reset_index(drop=True)
-    dm = df["Finding Labels"].str.get_dummies(sep="|")
-    if "No Finding" in dm.columns:
-        dm = dm.drop(columns=["No Finding"])
-    for label in LABELS:
-        if label not in dm.columns:
-            dm[label] = 0
-    dm = dm[LABELS]
+    model = get_model(pretrained=not args.no_pretrained).to(device)
+    criterion = nn.BCEWithLogitsLoss(pos_weight=get_pos_weight(splits["train"]).to(device))
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-    class_counts = dm.sum().replace(0, 1)
-    pos_weight = torch.clamp(
-        torch.tensor(
-            ((len(dm) - class_counts) / class_counts).to_numpy(),
-            dtype=torch.float32
-        ),
-        min=1.0, max=10.0
-    ).to(device)
-
-    sw = dm.dot(1.0 / class_counts).values.copy()
-    train_weights = torch.tensor(sw[train_ds.indices], dtype=torch.float32)
-
-    sampler = WeightedRandomSampler(train_weights, len(train_weights), replacement=True)
-
-    train_loader = DataLoader(train_ds, batch_size=8, sampler=sampler, num_workers=0)
-    val_loader   = DataLoader(val_ds,   batch_size=8, shuffle=False,   num_workers=0)
-
-    print(f"Train batches: {len(train_loader)}", flush=True)
-    print(f"Val   batches: {len(val_loader)}",   flush=True)
-
-    model = get_model()
-    for p in model.parameters():
-        p.requires_grad = False
-    for p in model.classifier.parameters():
-        p.requires_grad = True
-    model = model.to(device)
-
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-    optimizer = torch.optim.Adam(model.classifier.parameters(), lr=3e-4, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", patience=2, factor=0.5)
-
-    best_val   = float("inf")
-    no_improve = 0
-    phase      = 1
-    EPOCHS     = 15
-
-    for epoch in range(EPOCHS):
-        print(f"\nEpoch {epoch+1}/{EPOCHS}  [Phase {phase}]", flush=True)
-
-        if epoch == 4 and phase == 1:
-            phase = 2
-            print(">>> Phase 2: unfreezing denseblock4 + norm5 <<<", flush=True)
-            for n, p in model.features.named_parameters():
-                if "denseblock4" in n or "norm5" in n:
-                    p.requires_grad = True
-            optimizer = torch.optim.Adam([
-                {"params": [p for n, p in model.features.named_parameters()
-                            if "denseblock4" in n or "norm5" in n], "lr": 1e-5},
-                {"params": model.classifier.parameters(), "lr": 1e-4},
-            ], weight_decay=1e-4)
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", patience=2, factor=0.5)
-
-        if epoch == 9 and phase == 2:
-            phase = 3
-            print(">>> Phase 3: unfreezing full backbone <<<", flush=True)
-            for p in model.parameters():
-                p.requires_grad = True
-            optimizer = torch.optim.Adam([
-                {"params": model.features.parameters(),   "lr": 2e-6},
-                {"params": model.classifier.parameters(), "lr": 2e-5},
-            ], weight_decay=1e-4)
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", patience=2, factor=0.5)
+    best_val, no_improve, phase = float("inf"), 0, 0
+    for epoch in range(1, args.epochs + 1):
+        if phase_for(epoch) != phase:
+            phase = phase_for(epoch)
+            optimizer, scheduler = set_phase(model, phase, args.batch_size / BASE_BATCH)
+            no_improve = 0  # give each phase its own chance to improve
+        print(f"\nEpoch {epoch}/{args.epochs}  [Phase {phase}]", flush=True)
 
         model.train()
-        tloss = 0
-        for imgs, lbls in tqdm(train_loader, desc=f"Train Ep{epoch+1}"):
-            imgs = imgs.to(device)
-            lbls = lbls.float().to(device)
+        total = 0.0
+        for images, labels in tqdm(train_loader, desc="train", mininterval=10):
+            images, labels = images.to(device), labels.to(device)
             optimizer.zero_grad()
-            loss = criterion(model(imgs), lbls)
-            loss.backward()
+            with torch.autocast(device.type, enabled=use_amp):
+                loss = criterion(model(images), labels)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-            tloss += loss.item()
-        print(f"Train Loss: {tloss/len(train_loader):.4f}", flush=True)
+            scaler.step(optimizer)
+            scaler.update()
+            total += loss.item() * len(images)
 
-        model.eval()
-        vloss = 0
-        with torch.no_grad():
-            for imgs, lbls in tqdm(val_loader, desc=f"Val Ep{epoch+1}"):
-                imgs = imgs.to(device)
-                lbls = lbls.float().to(device)
-                vloss += criterion(model(imgs), lbls).item()
-        avg_val = vloss / len(val_loader)
-        print(f"Val   Loss: {avg_val:.4f}", flush=True)
-        scheduler.step(avg_val)
+        val_loss = validation_loss(model, val_loader, criterion, device)
+        scheduler.step(val_loss)
+        print(f"train loss {total / len(train_ds):.4f}   val loss {val_loss:.4f}", flush=True)
 
-        if avg_val < best_val:
-            best_val   = avg_val
-            no_improve = 0
-            torch.save(model.state_dict(), MODEL_OUT)
-            print(f"Model saved! (best val loss: {best_val:.4f})", flush=True)
+        if val_loss < best_val:
+            best_val, no_improve = val_loss, 0
+            torch.save(model.state_dict(), args.out)
+            print("Saved", args.out, flush=True)
         else:
             no_improve += 1
-            print(f"No improvement {no_improve}/5", flush=True)
-            if no_improve >= 5:
-                print("Early stopping triggered.", flush=True)
+            if no_improve >= PATIENCE:
+                print("Early stopping", flush=True)
                 break
 
-    print(f"\nTraining complete!", flush=True)
-    print(f"Best val loss : {best_val:.4f}", flush=True)
-    print(f"Model saved at: {MODEL_OUT}", flush=True)
+    print(f"\nBest val loss: {best_val:.4f}")
+
 
 if __name__ == "__main__":
     main()
