@@ -1,79 +1,80 @@
-# RespireAI — Chest X-Ray Disease Detection
+# RespireAI: chest X-ray disease detection
 
-Deep-learning app that looks at a chest X-ray and estimates the probability of 14 thoracic diseases, then shows **where** the model is looking with Grad-CAM heatmaps and produces a downloadable report.
+A web app that looks at a chest X-ray, scores 14 thoracic diseases, and uses Grad-CAM heatmaps to show which regions pushed each score up. You can download a short text report.
 
-> ⚠️ Student project for learning purposes. **Not for clinical use.** Always consult a qualified radiologist.
+> ⚠️ Student project for learning. **Not for clinical use.** Always consult a qualified radiologist.
 
-![App screenshot](docs/screenshot.png)
+This was a **team project**, built January to April 2026.
 
-## What it does
-- Upload a chest X-ray (PNG/JPG) in a Streamlit web app
-- Predicts 14 pathologies from the **NIH ChestX-ray14** dataset (Atelectasis, Cardiomegaly, Effusion, Pneumonia, Pneumothorax, Edema, and 8 more)
-- Uses a **separate decision threshold per disease**, tuned to maximise F1 (`best_thresholds.json`), instead of one fixed 0.5 cut-off
-- Draws **Grad-CAM** heatmaps for the top 3 predictions so you can see which lung regions drove each prediction
-- Estimates an "affected area" and severity level from the heatmaps
-- Generates a short report you can download as a text file
+![RespireAI scoring a chest X-ray, with heatmaps for the top three scores](docs/screenshot.png)
 
-## How the model was trained (`src/train.py`)
-- **Backbone:** DenseNet-121 pretrained on ImageNet, with a new 14-output classifier (multi-label, sigmoid outputs)
-- **Data:** a random 15,000-image subset of ChestX-ray14, split 12,750 train / 2,250 validation
-- **Class imbalance:** weighted BCE loss (`pos_weight`, clamped 1–10) plus a `WeightedRandomSampler` so rare diseases like Hernia are seen often enough
-- **Gradual unfreezing in 3 phases:**
-  1. Epochs 1–4: train only the classifier
-  2. Epochs 5–9: also unfreeze the last dense block (`denseblock4`, `norm5`)
-  3. Epoch 10+: fine-tune the whole network with very low learning rates
-- Augmentation (flips, ±10° rotation, brightness/contrast jitter), gradient clipping, `ReduceLROnPlateau`, early stopping after 5 epochs without improvement
+*The v1.0 model on an NIH X-ray labelled Effusion and Infiltration. It flags both, and also flags Atelectasis, which is not in the label.*
 
 ## Results
-Run `python evaluate.py` to reproduce these.
 
-| Metric (macro, 14 classes) | Value |
+**There are no trustworthy scores yet.** The first version was tested unfairly (see below). The evaluation is now fixed, but the model has not been retrained. Scores will be added here after a run of [`notebooks/train_on_kaggle.ipynb`](notebooks/train_on_kaggle.ipynb).
+
+## What was wrong with the first version, and what changed
+
+| Problem in v1.0 | Fix |
 | --- | --- |
-| ROC-AUC | [fill in] |
-| F1 | [fill in] |
-| Precision | [fill in] |
-| Recall | [fill in] |
+| Of 10,000 test images, 1,123 were also training images. | The test set is now the official NIH test list, and none of it is used for training. |
+| 5,162 test images came from a patient who was also in training, so the model could score well by recognising patients. | Patients are split, not images. The code stops if a patient is in two sets. |
+| Decision thresholds were chosen on the same images used for the final score. | Thresholds are chosen on validation patients, then fixed before testing. |
+| The sampler gave X-rays with no disease a weight of zero. All 6,877 of them in the training set were never shown to the model. | Training shuffles all images. Only the loss is weighted towards rare diseases. |
+| Validation images were randomly flipped and rotated like training images. | Validation uses unchanged images. |
 
-## Project structure
+`src/check_old_split.py` recounts the overlap from the NIH CSV by repeating v1.0's random choices.
+
+**The downloadable v1.0 weights still have these problems.** In particular, they can flag a disease on a healthy X-ray.
+
+## How it works
+
+- **Model:** DenseNet-121 pretrained on ImageNet, with a new layer of 14 outputs. One X-ray can have several diseases, so each output is an independent yes or no.
+- **Data:** [NIH ChestX-ray14](https://nihcc.app.box.com/v/ChestXray-NIHCC), 112,120 images from 30,805 patients. 10% of the non-test patients are held out for validation.
+- **Rare diseases:** weighted loss (`pos_weight`, limited to 1–10), calculated from training patients only.
+- **Training in three phases:** the new layer first (epochs 1–4), then the last dense block too (5–9), then the whole network at a low learning rate (10 onwards).
+- **Thresholds:** one per disease, chosen for the best F1 on validation patients.
+- **Reported scores:** ROC-AUC, F1, precision and recall per disease, a 95% interval for the average ROC-AUC, and how often an X-ray with no finding gets a false alarm.
+
+## Run the app
+
 ```
-respire-ai/
-├── best_thresholds.json   # per-disease thresholds produced by evaluate.py
-├── requirements.txt
-└── src/
-    ├── app.py             # Streamlit web app
-    ├── train.py           # training script
-    ├── evaluate.py        # metrics + threshold tuning
-    ├── predict.py         # command-line prediction with Grad-CAM
-    ├── gradcam.py         # Grad-CAM implementation
-    ├── model.py           # DenseNet-121 model definition
-    ├── dataset_loader.py  # ChestX-ray14 dataset class
-    ├── transforms.py      # image preprocessing
-    └── test_dataset.py    # quick dataset sanity check
+git clone https://github.com/ManPratap/respire-ai.git
+cd respire-ai
+pip install -r requirements.txt
 ```
 
-## Run it locally
-1. Clone the repo and install dependencies:
-   ```
-   git clone https://github.com/ManPratap/respire-ai.git
-   cd respire-ai
-   pip install -r requirements.txt
-   ```
-2. Download the trained weights `best_model.pth` from the [Releases page](../../releases) and put it in the repo root (it is ~28 MB, so it is not committed to git).
-3. Start the app:
-   ```
-   cd src
-   streamlit run app.py
-   ```
+Download `best_model.pth` from the [Releases page](../../releases) into the repo folder, then:
 
-To retrain, download [NIH ChestX-ray14](https://www.kaggle.com/datasets/nih-chest-xrays/data) into an `archive/` folder in the repo root, then run `python train.py` and `python evaluate.py` from `src/`.
+```
+cd src
+streamlit run app.py
+```
 
-## Limitations and next steps
-- The evaluation set (last 10,000 rows of the dataset) can overlap with the random training subset, and the split is by image rather than by patient, so the reported metrics are likely **optimistic**. Next step: a patient-level train/val/test split.
-- Thresholds are tuned on the same set they are evaluated on; a separate validation set would give a fairer estimate.
-- The "affected area" and severity are a heuristic based on Grad-CAM activation, not a clinical measurement.
-- Trained on 15k of the 112k images because of limited GPU time; training on the full dataset should improve rare classes.
+For one image without the app: `python predict.py path/to/xray.png`
 
-## Tech stack
-Python · PyTorch · torchvision · scikit-learn · OpenCV · Streamlit · pandas · NumPy
+## Train and test
 
-Built Jan–Apr 2026.
+The easiest way is the [Kaggle notebook](notebooks/train_on_kaggle.ipynb), which uses a free GPU and Kaggle's copy of the dataset. To run it on your own machine, download the [dataset](https://www.kaggle.com/datasets/nih-chest-xrays/data) into `archive/`, then from `src/`:
+
+```
+python resize_images.py
+python train.py --images ../archive_224
+python evaluate.py --images ../archive_224
+```
+
+`evaluate.py` writes `results.md`, `results.json` and a new `best_thresholds.json`. Thresholds only fit the weights they were made with, so always replace both files together.
+
+Run the tests with `pip install pytest` and `pytest`. They use small made-up images, so they need no download.
+
+## Limitations
+
+- NIH labels were extracted from radiology reports by software, so some are wrong.
+- All images come from one hospital system. Scores may drop on X-rays from elsewhere.
+- Scores are not calibrated: 90% does not mean a 90% chance of disease.
+- "Highlighted area" and "severity" come from the heatmap. They are not medical measurements.
+
+## Credits
+
+X-rays provided by the NIH Clinical Center. Dataset paper: Wang et al., *ChestX-ray8: Hospital-scale Chest X-ray Database and Benchmarks*, CVPR 2017.

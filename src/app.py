@@ -4,6 +4,7 @@ from PIL import Image
 import numpy as np
 import json
 import os
+import threading
 from datetime import datetime
 
 from dataset_loader import LABELS
@@ -173,6 +174,12 @@ def load_thresholds():
     return {l: 0.5 for l in LABELS}
 
 @st.cache_resource
+def model_lock():
+    # All visitors share one model. Two Grad-CAMs on it at once crash Python,
+    # so analyses take turns.
+    return threading.Lock()
+
+@st.cache_resource
 def load_model():
     m = get_model(pretrained=False)
     if os.path.exists(MODEL_PATH):
@@ -283,14 +290,14 @@ with right:
             <div class="empty-text">UPLOAD AN X-RAY AND<br>CLICK RUN ANALYSIS</div>
         </div>""", unsafe_allow_html=True)
     else:
-        with st.spinner("Analyzing..."):
+        with st.spinner("Analyzing..."), model_lock():
             img_arr = np.array(image.resize((224,224)))
             tensor  = val_transform(image).unsqueeze(0)
             with torch.no_grad():
                 probs = torch.sigmoid(model(tensor)).cpu().numpy()[0]
             detected = sorted(
                 [(LABELS[i], float(probs[i])) for i in range(14)
-                 if probs[i] >= thresholds.get(LABELS[i], 0.5)], 
+                 if probs[i] >= thresholds.get(LABELS[i], 0.5)],
                 key=lambda x: x[1], reverse=True
             )
             top3 = np.argsort(probs)[::-1][:3]
